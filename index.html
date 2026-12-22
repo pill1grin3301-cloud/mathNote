@@ -90,7 +90,7 @@
     header {
       display: flex;
       flex-wrap: nowrap;
-      gap: 0.75rem;
+      gap: 0.55rem;
       align-items: center;
       justify-content: space-between;
       margin-bottom: 1rem;
@@ -107,17 +107,17 @@
       display: flex;
       flex: 1 1 auto;
       flex-wrap: nowrap;
-      gap: 0.3rem;
+      gap: 0.4rem;
       align-items: center;
-      justify-content: flex-end;
+      justify-content: flex-start;
       min-width: 0;
     }
     .toolbar > button,
     .toolbar > a#btn-guide,
     .toolbar > .file-btn,
     .toolbar .auth-controls button {
-      padding: 0.34rem 0.42rem;
-      font-size: clamp(0.68rem, 1.05vw, 0.85rem);
+      padding: 0.4rem;
+      font-size: clamp(0.84rem, 1.08vw, 0.9rem);
       white-space: nowrap;
     }
 
@@ -6069,6 +6069,7 @@
           const keepPng = /png|webp|gif/i.test(file.type || '');
           let src = canvas.toDataURL(keepPng ? 'image/png' : 'image/jpeg', 0.82);
           if (src.length > 900_000) src = canvas.toDataURL('image/jpeg', 0.8);
+          if (src.length > 700_000) src = canvas.toDataURL('image/jpeg', 0.7);
           if (!SHEET_IMAGE_SRC.test(src) || src.length > 1_400_000) {
             resolve(null);
             return;
@@ -6095,6 +6096,55 @@
       };
       if (mf.mode === 'text') return pick('.ML__text-caret') || pick('.ML__caret');
       return pick('.ML__caret') || pick('.ML__text-caret');
+    }
+
+    function loadSheetImageElement(src) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = src;
+      });
+    }
+
+    async function shrinkOneSheetImage(img, maxEdge, quality) {
+      const el = await loadSheetImageElement(img.src);
+      if (!el) return false;
+      const scale = Math.min(1, maxEdge / Math.max(el.naturalWidth, el.naturalHeight, 1));
+      const w = Math.max(1, Math.round(el.naturalWidth * scale));
+      const h = Math.max(1, Math.round(el.naturalHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return false;
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(el, 0, 0, w, h);
+      const src = canvas.toDataURL('image/jpeg', quality);
+      if (!SHEET_IMAGE_SRC.test(src) || src.length >= img.src.length) return false;
+      img.src = src;
+      img.w = w;
+      img.h = h;
+      return true;
+    }
+
+    /** Если сохранение упёрлось в лимит запроса, картинки уменьшаются и уходят повторно. */
+    async function shrinkSheetImagesForSave(maxChars) {
+      const ids = Object.keys(sheetImages);
+      if (!ids.length) return false;
+      let changed = false;
+      for (const [maxEdge, quality] of [
+        [1200, 0.74],
+        [960, 0.66],
+        [720, 0.58],
+      ]) {
+        if (JSON.stringify(currentDocument()).length <= maxChars) break;
+        for (const id of ids) {
+          if (await shrinkOneSheetImage(sheetImages[id], maxEdge, quality)) changed = true;
+        }
+      }
+      return changed;
     }
 
     async function insertSheetImage(mf, blockId, file) {
@@ -9178,6 +9228,9 @@
       } catch {
         /* use fallback */
       }
+      if (response.status === 413) {
+        return 'лист слишком большой для сервера';
+      }
       return `Ошибка сервера (${response.status})`;
     }
 
@@ -9285,6 +9338,7 @@
     async function flushRemoteSaves() {
       if (remoteSaveInFlight) return remoteSaveTask;
       remoteSaveInFlight = true;
+      let shrunkThisFlush = false;
       try {
         while (
           remoteSaveQueued &&
@@ -9331,6 +9385,20 @@
             await loadRemoteNotebook();
             remoteConflict = false;
             break;
+          }
+
+          if (response.status === 413 && !shrunkThisFlush) {
+            shrunkThisFlush = true;
+            const changed = await shrinkSheetImagesForSave(6_500_000);
+            if (changed) {
+              save({ remote: false });
+              for (const block of blocks) {
+                const mf = blockElementById(block.id)?.querySelector('math-field');
+                if (mf) paintSheetImages(mf);
+              }
+              remoteSaveQueued = true;
+              continue;
+            }
           }
 
           if (!response.ok) {
