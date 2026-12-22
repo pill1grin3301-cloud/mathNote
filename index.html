@@ -2301,6 +2301,57 @@
       insertAutoFence(mf, '(', ')');
     }
 
+    /** В обычном тексте скобки остаются текстом: иначе набор уходит в формулу и мельчает. */
+    function insertTextAutoFence(mf, open, close) {
+      const model = mf._mathfield?.model;
+      try {
+        if (model && !model.selectionIsCollapsed) {
+          let selected = '';
+          try {
+            selected = mf.getValue(mf.selection, 'text') || '';
+          } catch {
+            selected = '';
+          }
+          if (!selected) {
+            try {
+              selected = String(model.getValue(model.selection, 'latex') || '')
+                .replace(/\\text\{([^{}]*)\}/g, '$1');
+            } catch {
+              selected = '';
+            }
+          }
+          mf.insert(open + selected + close, {
+            format: 'text',
+            mode: 'text',
+            insertionMode: 'replaceSelection',
+            selectionMode: 'after',
+          });
+          return;
+        }
+        mf.insert(open + close, {
+          format: 'text',
+          mode: 'text',
+          selectionMode: 'after',
+        });
+        mf.executeCommand('moveToPreviousChar');
+      } finally {
+        ensureTextMode(mf);
+        flushMathInlineShortcutBuffer(mf);
+      }
+    }
+
+    function skipTextCloseFence(mf, close) {
+      const model = mf?._mathfield?.model;
+      if (!model || model.selectionIsCollapsed === false) return false;
+      const left = model.at(model.position);
+      const next = left?.rightSibling;
+      if (!next || (next.mode && next.mode !== 'text')) return false;
+      const ch = atomPlainChar(next) || latinLetterOfAtom(next);
+      if (ch !== close) return false;
+      mf.executeCommand('moveToNextChar');
+      return true;
+    }
+
     function autoFencePair(e) {
       if (e.altKey || e.ctrlKey || e.metaKey) return null;
       if (e.key === '(') return ['(', ')'];
@@ -10747,8 +10798,24 @@
     }
 
     /** Enter в тексте. addRowAfter уводит поле в формулу и мельчит следующий набор. */
+    function caretInTextProse(mf) {
+      if (!mf) return false;
+      if (mf.mode === 'text') return true;
+      try {
+        const model = mf._mathfield?.model;
+        const atom = model?.at(model.position);
+        if (!atom) return false;
+        if (atom.mode === 'text') return true;
+        if (atom.type === 'first' && atom.rightSibling?.mode === 'text') return true;
+      } catch {
+        return false;
+      }
+      return false;
+    }
+
     function insertTextLineBreak(mf) {
       scrollDownForNewLine(mf);
+      ensureTextMode(mf);
       const indent = leadingTextIndent(mf);
       mf.executeCommand('addRowAfter');
       ensureTextMode(mf);
@@ -10864,8 +10931,12 @@
         const pending = textCharsBeforeCaret(mf, 8);
         if (pending === 'th') commitTextRunLatex(mf, block, 2, '\\operatorname{th}');
         if (fence) {
-          if (mf.mode !== 'math') mf.executeCommand(['switchMode', 'math', '', '']);
-          insertAutoFence(mf, fence[0], fence[1]);
+          if (fence[0] === '(' || fence[0] === '\\{') {
+            insertTextAutoFence(mf, fence[0] === '(' ? '(' : '{', fence[1] === ')' ? ')' : '}');
+          } else {
+            if (mf.mode !== 'math') mf.executeCommand(['switchMode', 'math', '', '']);
+            insertAutoFence(mf, fence[0], fence[1]);
+          }
         } else if (slash) {
           promoteSimpleMathArg(mf);
           insertSmartFraction(mf);
@@ -10957,6 +11028,34 @@
               mf.executeCommand(['switchMode', 'math', '', '']);
             }
             insertStretchAngleBrackets(mf);
+            saveMathField(mf, block.id);
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        if (
+          !e.altKey &&
+          (e.key === ')' || e.key === '}') &&
+          skipTextCloseFence(mf, e.key)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          saveMathField(mf, block.id);
+          return;
+        }
+        if (
+          !e.altKey &&
+          (e.key === '(' || e.key === '{') &&
+          mf._mathfield?.model &&
+          mf._mathfield.model.selectionIsCollapsed === false
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          try {
+            insertTextAutoFence(mf, e.key, e.key === '(' ? ')' : '}');
             saveMathField(mf, block.id);
           } catch {
             /* ignore */
@@ -11318,6 +11417,30 @@
           }
           return;
         }
+      }
+
+      if (
+        e.key === 'Enter' &&
+        block.type === 'text' &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        e.currentTarget?.tagName === 'MATH-FIELD' &&
+        e.currentTarget.mode !== 'text' &&
+        caretInTextProse(e.currentTarget)
+      ) {
+        const mf = e.currentTarget;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        try {
+          insertTextLineBreak(mf);
+          saveMathField(mf, block.id);
+        } catch {
+          /* ignore */
+        }
+        return;
       }
 
       if (
