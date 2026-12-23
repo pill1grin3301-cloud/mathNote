@@ -2301,6 +2301,67 @@
       insertAutoFence(mf, '(', ')');
     }
 
+    /** Обычная пунктуация текста: не уводим набор в формулу. */
+    function isTextProsePunct(e) {
+      return (
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        '-+=.,:;?!\'"–—'.includes(e.key)
+      );
+    }
+
+    function insertTextAutoFence(mf, open, close) {
+      const model = mf._mathfield?.model;
+      try {
+        if (model && !model.selectionIsCollapsed) {
+          let selected = '';
+          try {
+            selected = mf.getValue(mf.selection, 'text') || '';
+          } catch {
+            selected = '';
+          }
+          if (!selected) {
+            try {
+              selected = String(model.getValue(model.selection, 'latex') || '').replace(
+                /\\text\{([^{}]*)\}/g,
+                '$1'
+              );
+            } catch {
+              selected = '';
+            }
+          }
+          mf.insert(open + selected + close, {
+            format: 'text',
+            mode: 'text',
+            insertionMode: 'replaceSelection',
+            selectionMode: 'after',
+          });
+          return;
+        }
+        mf.insert(open + close, {
+          format: 'text',
+          mode: 'text',
+          selectionMode: 'after',
+        });
+        mf.executeCommand('moveToPreviousChar');
+      } finally {
+        ensureTextMode(mf);
+        flushMathInlineShortcutBuffer(mf);
+      }
+    }
+
+    function skipTextCloseFence(mf, close) {
+      const model = mf?._mathfield?.model;
+      if (!model || model.selectionIsCollapsed === false) return false;
+      const next = model.at(model.position)?.rightSibling;
+      if (!next || (next.mode && next.mode !== 'text')) return false;
+      const ch = atomPlainChar(next) || latinLetterOfAtom(next);
+      if (ch !== close) return false;
+      mf.executeCommand('moveToNextChar');
+      return true;
+    }
+
     function autoFencePair(e) {
       if (e.altKey || e.ctrlKey || e.metaKey) return null;
       if (e.key === '(') return ['(', ')'];
@@ -7524,6 +7585,7 @@
         mf.smartMode = false;
         mf.placeholder = 'Пояснение к шагу…';
         applyTextFieldMetrics(mf);
+        mf.addEventListener('input', () => restoreTextProse(mf));
         const wireTextBlockClick = () => {
           const host = mf.closest('.block');
           if (!host || textBlockClickWired.has(host)) return;
@@ -10442,6 +10504,40 @@
       }
     }
 
+    /** Дробь, степень, корень, модуль и плейсхолдер: здесь набор ещё формула. */
+    function textCaretNeedsMath(mf) {
+      try {
+        const model = mf?._mathfield?.model;
+        if (!model) return false;
+        let atom = model.at(model.position);
+        while (atom) {
+          if (atom.type === 'placeholder' || atom.type === 'genfrac' || atom.type === 'surd') {
+            return true;
+          }
+          if (
+            atom.parentBranch === 'superscript' ||
+            atom.parentBranch === 'subscript' ||
+            atom.parent?.type === 'leftright' ||
+            atom.parent?.type === 'genfrac' ||
+            atom.parent?.type === 'surd' ||
+            atom.parent?.type === 'subsup'
+          ) {
+            return true;
+          }
+          atom = atom.parent;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    }
+
+    function restoreTextProse(mf) {
+      if (!mf || mf._textMathLock || mf.mode !== 'math') return;
+      if (textCaretNeedsMath(mf)) return;
+      ensureTextMode(mf);
+    }
+
     function textAtomChars(atom) {
       if (!atom || atom.type === 'first' || isPlaceholderMathAtom(atom)) return '';
       if (atom.mode && atom.mode !== 'text') return null;
@@ -10749,6 +10845,7 @@
     /** Enter в тексте. addRowAfter уводит поле в формулу и мельчит следующий набор. */
     function insertTextLineBreak(mf) {
       scrollDownForNewLine(mf);
+      ensureTextMode(mf);
       const indent = leadingTextIndent(mf);
       mf.executeCommand('addRowAfter');
       ensureTextMode(mf);
@@ -10838,17 +10935,33 @@
           e.stopPropagation();
           e.stopImmediatePropagation?.();
           try {
-            commitTextRunLatex(
-              mf,
-              block,
-              shortcut.length - 1,
-              inlineShortcutLatex(mf, shortcut)
-            );
+            const latex = inlineShortcutLatex(mf, shortcut);
+            commitTextRunLatex(mf, block, shortcut.length - 1, latex);
+            resumeTextAfterSymbol(mf, block, latex);
           } catch {
             /* ignore */
           }
           return true;
         }
+      }
+
+      if (
+        block.type === 'text' &&
+        isTextProsePunct(e) &&
+        !mf._textMathLock &&
+        !textCaretNeedsMath(mf)
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        try {
+          mf.insert(e.key, { format: 'text', mode: 'text', selectionMode: 'after' });
+          ensureTextMode(mf);
+          saveMathField(mf, block.id);
+        } catch {
+          /* ignore */
+        }
+        return true;
       }
 
       const fence = autoFencePair(e);
@@ -10864,8 +10977,17 @@
         const pending = textCharsBeforeCaret(mf, 8);
         if (pending === 'th') commitTextRunLatex(mf, block, 2, '\\operatorname{th}');
         if (fence) {
-          if (mf.mode !== 'math') mf.executeCommand(['switchMode', 'math', '', '']);
-          insertAutoFence(mf, fence[0], fence[1]);
+          if (
+            block.type === 'text' &&
+            !mf._textMathLock &&
+            !textCaretNeedsMath(mf) &&
+            (fence[0] === '(' || fence[0] === '\\{')
+          ) {
+            insertTextAutoFence(mf, fence[0] === '(' ? '(' : '{', fence[1] === ')' ? ')' : '}');
+          } else {
+            if (mf.mode !== 'math') mf.executeCommand(['switchMode', 'math', '', '']);
+            insertAutoFence(mf, fence[0], fence[1]);
+          }
         } else if (slash) {
           promoteSimpleMathArg(mf);
           insertSmartFraction(mf);
@@ -10885,6 +11007,9 @@
     }
 
     function onFieldKey(e, block) {
+      if (block.type === 'text' && e.currentTarget?.tagName === 'MATH-FIELD') {
+        restoreTextProse(e.currentTarget);
+      }
       if (
         block.type === 'text' &&
         e.key === 'Tab' &&
@@ -10924,6 +11049,7 @@
         e.stopPropagation();
         e.stopImmediatePropagation?.();
         const next = mf.mode === 'math' ? 'text' : 'math';
+        mf._textMathLock = next === 'math';
         try {
           mf.executeCommand(['switchMode', next, '', '']);
         } catch {
@@ -10933,6 +11059,7 @@
             /* ignore */
           }
         }
+        if (next === 'text') ensureTextMode(mf);
         return;
       }
 
@@ -10957,6 +11084,53 @@
               mf.executeCommand(['switchMode', 'math', '', '']);
             }
             insertStretchAngleBrackets(mf);
+            saveMathField(mf, block.id);
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        if (
+          !e.altKey &&
+          (e.key === ')' || e.key === '}' || e.key === ']') &&
+          skipTextCloseFence(mf, e.key)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          saveMathField(mf, block.id);
+          return;
+        }
+        if (
+          !e.altKey &&
+          e.key === '[' &&
+          !mf._textMathLock &&
+          !textCaretNeedsMath(mf)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          try {
+            insertTextAutoFence(mf, '[', ']');
+            saveMathField(mf, block.id);
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        if (
+          !e.altKey &&
+          (e.key === '(' || e.key === '{') &&
+          mf._mathfield?.model &&
+          mf._mathfield.model.selectionIsCollapsed === false &&
+          !mf._textMathLock &&
+          !textCaretNeedsMath(mf)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          try {
+            insertTextAutoFence(mf, e.key, e.key === '(' ? ')' : '}');
             saveMathField(mf, block.id);
           } catch {
             /* ignore */
@@ -11318,6 +11492,31 @@
           }
           return;
         }
+      }
+
+      if (
+        e.key === 'Enter' &&
+        block.type === 'text' &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        e.currentTarget?.tagName === 'MATH-FIELD' &&
+        e.currentTarget.mode === 'math' &&
+        !e.currentTarget._textMathLock &&
+        !textCaretNeedsMath(e.currentTarget)
+      ) {
+        const mf = e.currentTarget;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        try {
+          insertTextLineBreak(mf);
+          saveMathField(mf, block.id);
+        } catch {
+          /* ignore */
+        }
+        return;
       }
 
       if (
