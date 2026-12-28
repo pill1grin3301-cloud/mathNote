@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>mathNote</title>
+  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/mathlive@0.105.0/+esm" />
   <script>
     // сразу, чтобы не мигала светлая тема
     try {
@@ -9253,18 +9254,22 @@
       saveTimer = setTimeout(save, 600);
     }
 
-    function save({ remote = true } = {}) {
+    let pendingCopy = null;
+    function save({ remote = true, confirmedVersion = null } = {}) {
       clearTimeout(saveTimer);
       saveTimer = null;
       const doc = {
         title: titleEl.value,
         blocks: blocks.map(({ id, type, content }) => ({ id, type, content })),
         images: imagesSnapshot(),
+        confirmedVersion,
+        copyId: remote && authState?.notebookId ? uid() : null,
         pendingVersion: remote && authState?.notebookId ? notebookVersion : null,
         updatedAt: new Date().toISOString(),
       };
       const raw = JSON.stringify(doc);
       const key = documentStorageKey();
+      pendingCopy = doc.copyId ? { key, id: doc.copyId } : null;
       const write = ++lastLocalWrite;
       if (remote && authState?.token && authState.notebookId) setStatus('синхронизация…');
       const saved = () => {
@@ -9386,7 +9391,7 @@
       return response;
     }
 
-    function applyRemoteNotebook(notebook) {
+    function applyRemoteNotebook(notebook, fromCache = false) {
       ignoreEditorEvents = true;
       titleEl.value =
         typeof notebook.title === 'string' && notebook.title
@@ -9404,11 +9409,52 @@
       notebookReady = true;
       render();
       ignoreEditorEvents = false;
-      save({ remote: false });
+      if (!fromCache) save({ remote: false, confirmedVersion: notebookVersion });
+    }
+
+    async function restoreCachedNotebook() {
+      const key = documentStorageKey();
+      const id = authState.notebookId;
+      const [raw, response] = await Promise.all([
+        readNote(key),
+        apiRequest('/api/notebooks', { cache: 'no-store' }),
+      ]);
+      if (response.status === 401) throw new Error('Сессия истекла');
+      if (!raw || !response.ok || key !== documentStorageKey()) return false;
+      const info = (await response.json()).find(item => item.id === id);
+      if (!info) return false;
+      let copy;
+      try { copy = JSON.parse(raw); } catch { return false; }
+      if (!Array.isArray(copy?.blocks)) return false;
+
+      // Подтверждение PUT хранится отдельно, чтобы не переписывать все картинки.
+      let version = copy.confirmedVersion;
+      if (copy.copyId) {
+        try {
+          const ack = JSON.parse(localStorage.getItem(key + '.ack'));
+          if (ack?.id === copy.copyId) version = ack.version;
+        } catch {}
+      }
+      const retry = !version && copy.pendingVersion === info.version;
+      if (!retry && version !== info.version) return false;
+      applyRemoteNotebook({
+        ...info,
+        title: retry ? copy.title : info.title,
+        document: copy,
+      }, true);
+      hasLocalDocument = true;
+      if (retry) {
+        pendingCopy = { key, id: copy.copyId || uid() };
+        queueRemoteSave();
+      } else {
+        setStatus('лист синхронизирован');
+      }
+      return true;
     }
 
     async function loadRemoteNotebook(recover = false) {
       if (!authState?.token) return false;
+      if (recover && authState.notebookId && await restoreCachedNotebook()) return true;
       if (!authState.notebookId) {
         const listResponse = await apiRequest('/api/notebooks');
         if (!listResponse.ok) throw new Error(await responseMessage(listResponse));
@@ -9434,23 +9480,9 @@
       }
       if (!response.ok) throw new Error(await responseMessage(response));
       const notebook = await response.json();
-      if (recover) {
-        // При перезагрузке браузер может оборвать большой PUT.
-        const raw = await readNote(documentStorageKey());
-        let draft;
-        try { draft = JSON.parse(raw); } catch {}
-        if (draft?.pendingVersion != null && draft.pendingVersion === Number(notebook.version)) {
-          await load();
-          notebookVersion = draft.pendingVersion;
-          notebookReady = true;
-          render();
-          queueRemoteSave();
-          return true;
-        }
-      }
       applyRemoteNotebook(notebook);
       setStatus('лист загружен с сервера');
-      void refreshLibrary();
+      if (document.body.classList.contains('library-open')) void refreshLibrary();
       return true;
     }
 
@@ -9500,6 +9532,7 @@
           remoteSaveQueued = false;
           const notebookId = authState.notebookId;
           const token = authState.token;
+          const copy = pendingCopy;
           const snapshot = currentDocument();
           const baseVersion = notebookVersion;
           const body = JSON.stringify({
@@ -9555,6 +9588,14 @@
           }
           const saved = await response.json();
           notebookVersion = Number(saved.version);
+          if (copy && copy === pendingCopy && copy.key === documentStorageKey()) {
+            try {
+              localStorage.setItem(copy.key + '.ack', JSON.stringify({
+                id: copy.id, version: notebookVersion,
+              }));
+            } catch { /* Без подтверждения при открытии загрузим лист с сервера. */ }
+            pendingCopy = null;
+          }
           setStatus('синхронизировано ' + new Date().toLocaleTimeString());
         }
       } catch (error) {
@@ -12897,7 +12938,6 @@
         queueMicrotask(() => openAuthDialog());
       }
       focusBlock(blocks[0]?.id);
-      void refreshLibrary();
     }
 
     void initialize();

@@ -2,7 +2,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.models import NotebookORM
 
@@ -70,6 +70,7 @@ class NotebooksRepository:
     def list_owned(self, owner_id: UUID) -> list[NotebookORM]:
         statement = (
             select(NotebookORM)
+            .options(defer(NotebookORM.document, raiseload=True))
             .where(
                 NotebookORM.owner_id == owner_id,
                 NotebookORM.deleted_at.is_(None),
