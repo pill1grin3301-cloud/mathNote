@@ -1623,8 +1623,25 @@
     /** Старый текстовый блок — обычная строка. Новый — LaTeX, в том числе `слово $ \\theta $`. */
     function isStoredTextLatex(content) {
       const raw = content ?? '';
+      // Блок с одной картинкой может не содержать ни \text, ни разделителей $.
+      if (/\\htmlData\{mnimg=[a-zA-Z0-9]{4,32}[,}]/.test(raw)) return true;
       if (/\\(?:text|textbackslash|displaystyle|displaylines)\b|\\\\/.test(raw)) return true;
       return /\$[^$]*\$/.test(raw);
+    }
+
+    function repairEscapedImages(content) {
+      if (!content.includes('htmlData') || !content.includes('\\textbackslash')) return content;
+      // Восстанавливаем только служебные команды с известной картинкой листа.
+      const escaped = /\\textbackslash(?:\\\{\\\}|\{\})htmlData\\\{mnimg=([a-zA-Z0-9]{4,32})((?:,(?:ox|oy|w|h|rot)=-?\d+)*)\\\}\\\{\\textbackslash(?:\\\{\\\}|\{\})rule\\\{0px\\\}\\\{0px\\\}\\\}/g;
+      const fixed = content.replace(escaped, (original, id, fields) => {
+        if (!Object.hasOwn(sheetImages, id)) return original;
+        return '\\htmlData{mnimg=' + id + fields + '}{\\rule{0px}{0px}}';
+      });
+      if (fixed === content) return content;
+      // Убираем обёртку, которую добавило преобразование обычного текста.
+      return fixed
+        .replace(/\\text\{\s*((?:\\htmlData\{mnimg=[^{}]+\}\{\\rule\{0px\}\{0px\}\}\s*)+)\}/g, '$1')
+        .replace(/^\s*\$\$\s*(\\htmlData\{mnimg=[^{}]+\}\{\\rule\{0px\}\{0px\}\})\s*\$\$\s*$/, '$1');
     }
 
     function textContentToLatex(content) {
@@ -7666,6 +7683,7 @@
       }
       // Space вставляет матв пробел (по умолчанию MathLive его игнорирует)
       mf.mathModeSpace = '\\:';
+      block.content = repairEscapedImages(block.content || '');
       mf.value =
         block.type === 'text'
           ? textContentToLatex(block.content || '')
